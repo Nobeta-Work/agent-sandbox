@@ -1,42 +1,29 @@
-name: Reproduce delayed claim watch on kind
+name: Upstream checks on the claim fix
 on:
   push:
     branches: ['verify/claim-assignment-cleanup']
 permissions:
   contents: read
 jobs:
-  kind:
+  check:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 0
+          ref: 37dd8ad5e089c00793fed637e0dff9c4bcc1d63b
           persist-credentials: false
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.4'
-      - name: Start disposable API server and install the real CRDs
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Run the project checks
         run: |
-          gofmt -w verifyclaim/main.go
-          go build -o "$RUNNER_TEMP/probe-before" ./verifyclaim &
-          build=$!
-          go install sigs.k8s.io/kind@v0.31.0
-          "$(go env GOPATH)/bin/kind" create cluster --name claim-guard --wait 120s
-          kubectl apply --server-side -f k8s/crds
-          kubectl wait --for=condition=Established --timeout=60s -f k8s/crds
-          wait "$build"
-      - name: Observe adoption through controller-runtime with the Claim informer delayed
-        run: |
-          export PROBE_CLUSTER="$(kubectl config current-context)"
-          git restore --source=37dd8ad5e089c00793fed637e0dff9c4bcc1d63b -- extensions/controllers/sandboxclaim_controller.go
-          go build -o "$RUNNER_TEMP/probe-after" ./verifyclaim
-          "$RUNNER_TEMP/probe-before" baseline
-          "$RUNNER_TEMP/probe-after" fixed
-      - name: Inspect final ownership
-        if: always()
-        run: |
-          if [[ "$(kubectl config current-context)" == kind-claim-guard ]]; then
-            kubectl get sandboxes.agents.x-k8s.io -A -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,OWNER:.metadata.ownerReferences[0].kind'
-            kubectl get sandboxclaims.extensions.agents.x-k8s.io -A
-          fi
+          python3 -m pip install pyyaml
+          make all
+          git diff --exit-code
