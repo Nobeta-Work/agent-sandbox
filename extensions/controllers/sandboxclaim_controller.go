@@ -85,6 +85,8 @@ var ErrWarmPoolNotFound = errors.New("SandboxWarmPool not found")
 // AdoptionConflict reason instead of ReconcilerError.
 var errAdoptionConflict = errors.New("adoption write conflict")
 
+var errStaleClaimAssignment = errors.New("claim changed during assignment cleanup")
+
 type warmCandidatesPendingError struct {
 	pendingCandidates int
 	retryAfter        time.Duration
@@ -398,6 +400,12 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	} else {
 		// Ensure Sandbox exists and is configured.
 		sandbox, reconcileErr = r.reconcileActive(ctx, claim)
+	}
+
+	// A newer Claim version may already name a replacement. Let the Claim
+	// watch enqueue it instead of publishing status from the stale pass.
+	if errors.Is(reconcileErr, errStaleClaimAssignment) {
+		return ctrl.Result{}, nil
 	}
 
 	// Pending warm candidates are expected transient state, not a claim failure.
@@ -2308,6 +2316,25 @@ func validateVolumeClaimTemplates(vcts []v1beta1.PersistentVolumeClaimTemplate) 
 	return nil
 }
 
+// clearStaleAssignment only clears the reference on the Claim version we
+// inspected. An unconditional patch could remove a newer assignment and
+// let this pass adopt a second Sandbox using the returned resourceVersion.
+func (r *SandboxClaimReconciler) clearStaleAssignment(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, fromLabel bool) error {
+	patch := client.MergeFromWithOptions(claim.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if fromLabel {
+		delete(claim.Labels, extensionsv1beta1.DeprecatedAssignedSandboxNameLabel)
+	} else {
+		delete(claim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
+	}
+	if err := r.Patch(ctx, claim, patch); err != nil {
+		if k8errors.IsConflict(err) {
+			return errStaleClaimAssignment
+		}
+		return err
+	}
+	return nil
+}
+
 // migrateLegacyAssignedSandboxLabel migrates legacy assigned Sandbox name from label to annotation.
 func (r *SandboxClaimReconciler) migrateLegacyAssignedSandboxLabel(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, sbName string) error {
 	patch := client.MergeFrom(claim.DeepCopy())
@@ -2424,13 +2451,7 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 				logger.Info("Sandbox found in claim metadata still in warm pool, trying to complete adoption", "sandbox", sbName, "claim", claim.Name)
 				if err := verifySandboxCandidate(sandbox, claim); err != nil {
 					logger.Info("Sandbox recorded in claim metadata cannot be adopted, removing stale reference", "sandboxName", sbName, "fromLabel", fromLabel, "claim", claim.Name, "reason", err.Error())
-					patch := client.MergeFrom(claim.DeepCopy())
-					if fromLabel {
-						delete(claim.Labels, extensionsv1beta1.DeprecatedAssignedSandboxNameLabel)
-					} else {
-						delete(claim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
-					}
-					if err := r.Patch(ctx, claim, patch); err != nil {
+					if err := r.clearStaleAssignment(ctx, claim, fromLabel); err != nil {
 						return nil, fmt.Errorf("failed to remove invalid sandbox reference: %w", err)
 					}
 				} else {
@@ -2466,13 +2487,7 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 					gv.Group == extensionsv1beta1.GroupVersion.Group &&
 					controllerRef.Kind == "SandboxClaim" {
 					logger.Info("Sandbox recorded in claim metadata belongs to another claim, removing stale reference", "sandboxName", sbName, "fromLabel", fromLabel, "claim", claim.Name, "ownerClaim", controllerRef.Name, "ownerUID", controllerRef.UID)
-					patch := client.MergeFrom(claim.DeepCopy())
-					if fromLabel {
-						delete(claim.Labels, extensionsv1beta1.DeprecatedAssignedSandboxNameLabel)
-					} else {
-						delete(claim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
-					}
-					if err := r.Patch(ctx, claim, patch); err != nil {
+					if err := r.clearStaleAssignment(ctx, claim, fromLabel); err != nil {
 						return nil, fmt.Errorf("failed to remove sandbox reference owned by another claim: %w", err)
 					}
 				}
@@ -2480,13 +2495,7 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 			logger.V(4).Info("Sandbox recorded in claim metadata belongs to another claim, falling through", "sandbox", sbName, "claim", claim.Name)
 		} else if k8errors.IsNotFound(err) {
 			logger.Info("Sandbox recorded in claim metadata not found, removing stale reference", "sandboxName", sbName, "claim", claim.Name)
-			patch := client.MergeFrom(claim.DeepCopy())
-			if fromLabel {
-				delete(claim.Labels, extensionsv1beta1.DeprecatedAssignedSandboxNameLabel)
-			} else {
-				delete(claim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
-			}
-			if err := r.Patch(ctx, claim, patch); err != nil {
+			if err := r.clearStaleAssignment(ctx, claim, fromLabel); err != nil {
 				return nil, fmt.Errorf("failed to remove stale sandbox reference from claim metadata: %w", err)
 			}
 			logger.Info("Successfully removed stale sandbox reference from claim metadata", "sandbox", sbName, "claim", claim.Name)

@@ -10324,6 +10324,65 @@ func TestSandboxClaimClearsDeletedAdoptedSandboxWithoutReplacement(t *testing.T)
 	require.Empty(t, updated.Status.SandboxStatus.PodIPs, "stale podIPs must not survive the deleted Sandbox")
 }
 
+// If the Sandbox watch delivers a replacement's ownership change before the
+// Claim watch catches up, another pass can still see the deleted assignment.
+func TestSandboxClaimStaleCleanupPreservesReplacement(t *testing.T) {
+	ctx := context.Background()
+	scheme := newScheme(t)
+	claim, template, pool, original := newOptimisticLockTestObjects()
+	replacement := newPoolCandidateSandbox("replacement")
+	spare := newPoolCandidateSandbox("spare")
+	api := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(claim, template, pool, original, replacement, spare).
+		WithStatusSubresource(claim).Build()
+	r := &SandboxClaimReconciler{
+		Client:           api,
+		APIReader:        api,
+		Scheme:           scheme,
+		Tracer:           asmetrics.NewNoOp(),
+		WarmSandboxQueue: queue.NewSimpleSandboxQueue(),
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	var stale extensionsv1beta1.SandboxClaim
+	require.NoError(t, api.Get(ctx, req.NamespacedName, &stale))
+	require.Equal(t, original.Name, stale.Status.SandboxStatus.Name)
+
+	require.NoError(t, api.Delete(ctx, original))
+	for _, sb := range []*sandboxv1beta1.Sandbox{replacement, spare} {
+		r.WarmSandboxQueue.Add(queue.GetNamespacedWarmPoolName(pool.Namespace, pool.Name),
+			queue.SandboxKey{Namespace: sb.Namespace, Name: sb.Name})
+	}
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	var bound extensionsv1beta1.SandboxClaim
+	require.NoError(t, api.Get(ctx, req.NamespacedName, &bound))
+	require.Equal(t, replacement.Name, bound.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
+	require.Equal(t, replacement.Name, bound.Status.SandboxStatus.Name)
+
+	// Only the Claim cache lags. All writes and APIReader reads go to the same store.
+	r.Client = interceptor.NewClient(api, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cached, ok := obj.(*extensionsv1beta1.SandboxClaim); ok && key == req.NamespacedName {
+				stale.DeepCopyInto(cached)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var current extensionsv1beta1.SandboxClaim
+	require.NoError(t, api.Get(ctx, req.NamespacedName, &current))
+	require.Equal(t, replacement.Name, current.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation], "stale cleanup replaced the new assignment")
+	require.Equal(t, bound.Status, current.Status)
+	var member sandboxv1beta1.Sandbox
+	require.NoError(t, api.Get(ctx, client.ObjectKeyFromObject(spare), &member))
+	require.True(t, metav1.IsControlledBy(&member, pool), "the spare must remain in the pool")
+}
+
 // TestSandboxClaimStatusBindingCacheLag: cached Get reports NotFound for the
 // status-named Sandbox while the API server still has it. Confirm via
 // APIReader and keep the binding instead of clearing and creating a duplicate.
