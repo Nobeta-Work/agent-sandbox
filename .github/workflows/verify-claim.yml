@@ -1,49 +1,42 @@
-name: Verify claim assignment
+name: Reproduce delayed claim watch on kind
 on:
   push:
     branches: ['verify/claim-assignment-cleanup']
 permissions:
   contents: read
 jobs:
-  verify:
+  kind:
     runs-on: ubuntu-latest
-    timeout-minutes: 24
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 37dd8ad5e089c00793fed637e0dff9c4bcc1d63b
           fetch-depth: 0
           persist-credentials: false
-      - name: Preserve the verified Git history for offline development
-        run: |
-          git branch verified HEAD
-          git bundle create "$RUNNER_TEMP/agent-sandbox.bundle" refs/heads/verified
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: source-history
-          path: ${{ runner.temp }}/agent-sandbox.bundle
-          retention-days: 1
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.4'
-      - name: Verify scope and format
+      - name: Start disposable API server and install the real CRDs
         run: |
-          git diff --check e0697b7c61c3f65749e4c78bcb9e828fc0816fe2 HEAD
-          go version
-          files=$(gofmt -l extensions/controllers/sandboxclaim_controller{,_test}.go)
-          if [ -n "$files" ]; then gofmt -d $files; exit 1; fi
-      - name: Confirm that the test catches the bug on main
+          gofmt -w verifyclaim/main.go
+          go build -o "$RUNNER_TEMP/probe-before" ./verifyclaim &
+          build=$!
+          go install sigs.k8s.io/kind@v0.31.0
+          "$(go env GOPATH)/bin/kind" create cluster --name claim-guard --wait 120s
+          kubectl apply --server-side -f k8s/crds
+          kubectl wait --for=condition=Established --timeout=60s -f k8s/crds
+          wait "$build"
+      - name: Observe adoption through controller-runtime with the Claim informer delayed
         run: |
-          set -o pipefail
-          file=extensions/controllers/sandboxclaim_controller.go
-          git restore --source=e0697b7c61c3f65749e4c78bcb9e828fc0816fe2 -- "$file"
-          trap 'git restore -- "$file"' EXIT
-          if go test -race -count=1 -run '^TestSandboxClaimStaleCleanupPreservesReplacement$' -v ./extensions/controllers 2>&1 | tee "$RUNNER_TEMP/before.log"; then
-            echo 'Unexpected pass on baseline'
-            exit 1
+          export PROBE_CLUSTER="$(kubectl config current-context)"
+          git restore --source=37dd8ad5e089c00793fed637e0dff9c4bcc1d63b -- extensions/controllers/sandboxclaim_controller.go
+          go build -o "$RUNNER_TEMP/probe-after" ./verifyclaim
+          "$RUNNER_TEMP/probe-before" baseline
+          "$RUNNER_TEMP/probe-after" fixed
+      - name: Inspect final ownership
+        if: always()
+        run: |
+          if [[ "$(kubectl config current-context)" == kind-claim-guard ]]; then
+            kubectl get sandboxes.agents.x-k8s.io -A -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,OWNER:.metadata.ownerReferences[0].kind'
+            kubectl get sandboxclaims.extensions.agents.x-k8s.io -A
           fi
-          grep -F 'stale cleanup replaced the new assignment' "$RUNNER_TEMP/before.log"
-      - name: Exercise the fix repeatedly
-        run: go test -race -count=25 -run '^TestSandboxClaimStaleCleanupPreservesReplacement$' ./extensions/controllers
-      - name: Check the controllers, queue and lifecycle packages
-        run: go test -race -count=1 ./extensions/controllers/... ./controllers/... ./internal/lifecycle/...
